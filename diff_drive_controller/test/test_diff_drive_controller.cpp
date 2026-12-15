@@ -1584,6 +1584,96 @@ TEST_F(TestDiffDriveController, test_open_loop_odometry_with_unclamped_input)
   executor.cancel();
 }
 
+// Multipliers chosen so that dropping or swapping any of them changes the expected values.
+const double multiplier_test_wheel_separation = 0.4;
+const double multiplier_test_wheel_radius = 0.1;
+const double multiplier_test_separation_multiplier = 1.5;     // effective separation 0.6 m
+const double multiplier_test_left_radius_multiplier = 0.8;    // effective left radius 0.08 m
+const double multiplier_test_right_radius_multiplier = 1.25;  // effective right radius 0.125 m
+
+std::vector<rclcpp::Parameter> multiplier_test_parameters(bool open_loop)
+{
+  return {
+    rclcpp::Parameter("wheel_separation", multiplier_test_wheel_separation),
+    rclcpp::Parameter("wheel_radius", multiplier_test_wheel_radius),
+    rclcpp::Parameter("wheel_separation_multiplier", multiplier_test_separation_multiplier),
+    rclcpp::Parameter("left_wheel_radius_multiplier", multiplier_test_left_radius_multiplier),
+    rclcpp::Parameter("right_wheel_radius_multiplier", multiplier_test_right_radius_multiplier),
+    rclcpp::Parameter("open_loop", open_loop),
+    rclcpp::Parameter("position_feedback", false)};
+}
+
+TEST_F(TestDiffDriveController, multipliers_scale_wheel_velocity_commands)
+{
+  ASSERT_EQ(
+    InitController(left_wheel_names, right_wheel_names, multiplier_test_parameters(true)),
+    controller_interface::return_type::OK);
+
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(controller_->get_node()->get_node_base_interface());
+
+  ASSERT_TRUE(configure_succeeds(controller_));
+  assignResourcesNoFeedback();
+  ASSERT_TRUE(activate_succeeds(controller_));
+  waitForSetup(executor);
+
+  const double linear = 1.0;
+  const double angular = 0.5;
+  publish(linear, angular);
+  controller_->wait_for_twist(executor);
+
+  ASSERT_EQ(
+    controller_->update(rclcpp::Time(0, 0, RCL_ROS_TIME), rclcpp::Duration::from_seconds(0.01)),
+    controller_interface::return_type::OK);
+
+  // left:  (1.0 - 0.5 * 0.6 / 2) / 0.08  = 10.625 rad/s (9.0 without multipliers)
+  // right: (1.0 + 0.5 * 0.6 / 2) / 0.125 = 9.2 rad/s (11.0 without multipliers)
+  EXPECT_NEAR(left_wheel_vel_cmd_->get_optional().value(), 10.625, 1e-9);
+  EXPECT_NEAR(right_wheel_vel_cmd_->get_optional().value(), 9.2, 1e-9);
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  ASSERT_TRUE(deactivate_succeeds(controller_));
+  ASSERT_TRUE(cleanup_succeeds(controller_));
+  executor.cancel();
+}
+
+TEST_F(TestDiffDriveController, multipliers_scale_odometry_from_wheel_velocity_feedback)
+{
+  ASSERT_EQ(
+    InitController(left_wheel_names, right_wheel_names, multiplier_test_parameters(false)),
+    controller_interface::return_type::OK);
+
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(controller_->get_node()->get_node_base_interface());
+
+  ASSERT_TRUE(configure_succeeds(controller_));
+  assignResourcesVelFeedback();
+  ASSERT_TRUE(activate_succeeds(controller_));
+  waitForSetup(executor);
+
+  ASSERT_TRUE(left_wheel_vel_state_->set_value(10.0));
+  ASSERT_TRUE(right_wheel_vel_state_->set_value(12.0));
+
+  // update() skips odometry until a command was received, so send a stop command
+  publish(0.0, 0.0);
+  controller_->wait_for_twist(executor);
+
+  const double dt = 0.1;
+  ASSERT_EQ(
+    controller_->update(rclcpp::Time(0, 0, RCL_ROS_TIME), rclcpp::Duration::from_seconds(dt)),
+    controller_interface::return_type::OK);
+
+  // linear:  (10.0 * 0.08 + 12.0 * 0.125) / 2 = 1.15 m/s (1.1 without multipliers)
+  // angular: (12.0 * 0.125 - 10.0 * 0.08) / 0.6 = 7/6 rad/s (0.5 without multipliers)
+  EXPECT_NEAR(controller_->odometry_.getLinear(), 1.15, 1e-9);
+  EXPECT_NEAR(controller_->odometry_.getAngular(), 7.0 / 6.0, 1e-9);
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  ASSERT_TRUE(deactivate_succeeds(controller_));
+  ASSERT_TRUE(cleanup_succeeds(controller_));
+  executor.cancel();
+}
+
 int main(int argc, char ** argv)
 {
   ::testing::InitGoogleTest(&argc, argv);
